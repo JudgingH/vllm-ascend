@@ -14,9 +14,10 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
+import torch_npu
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config_or_none
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -48,8 +49,13 @@ from vllm_ascend.ops.rope_dsv4 import (
     get_full_cos_and_sin_dsa_for_layer,
 )
 from vllm_ascend.ops.triton.c2_ring_metadata import build_c2_ring_metadata
+from vllm_ascend.quantization.methods import AscendW8A8DynamicLinearMethod
 from vllm_ascend.utils import (
+    ACL_FORMAT_FRACTAL_NZ,
+    enable_custom_op,
     get_potential_max_tokens,
+    is_deepseek_v41,
+    is_internal_npu_format,
     npu_stream_switch,
     oproj_tp_enable,
 )
@@ -61,6 +67,15 @@ from vllm_ascend.worker.device_metadata import (
 )
 
 V41_METADATA_BUFFER_SIZE = 1024
+MLA_PROLOG_HIDDEN_SIZE = 5120
+MLA_PROLOG_Q_RANK = 1280
+MLA_PROLOG_HEAD_SIZE = 512
+MLA_PROLOG_ROPE_SIZE = 64
+MLA_PROLOG_MAX_HEADS = 64
+MLA_PROLOG_MAX_TOKENS = 4096
+MLA_PROLOG_CACHE_PAGE_ROWS = 128
+MLA_PROLOG_INT8_NZ_TILE_ROWS = 16
+MLA_PROLOG_INT8_NZ_TILE_COLUMNS = 32
 
 
 @eager_break_during_capture
@@ -357,8 +372,12 @@ class AscendDSAV41Impl:
     model construction is independent from cache-aware attention execution.
     """
 
+    _fused_mla_prolog = None
+
     def __init__(self, prefix, role, topology, long_kv_source_prefix, index_k_source_prefix):
-        self.multistream_dsv4_dsa_overlap = get_ascend_config().multistream_dsv4_dsa_overlap
+        config = get_ascend_config()
+        self.multistream_dsv4_dsa_overlap = config.multistream_dsv4_dsa_overlap
+        self._fused_mla_prolog = self._resolve_fused_mla_prolog()
         self.prefix = prefix
         self.layer_name = f"{prefix}.attn"
         self.role = role
@@ -369,6 +388,32 @@ class AscendDSAV41Impl:
         self.compressor_state_prefix = (
             f"{prefix}.compressor.state_cache" if role.is_kv_source and role.compress_ratio == 2 else None
         )
+
+    @staticmethod
+    def _resolve_fused_mla_prolog():
+        vllm_config = get_current_vllm_config_or_none()
+        if vllm_config is None:
+            return None
+        transfer = vllm_config.kv_transfer_config
+        if transfer is None or not transfer.is_kv_consumer or transfer.is_kv_producer:
+            return None
+
+        model_config = vllm_config.model_config
+        if (
+            model_config is None
+            or not is_deepseek_v41(model_config.hf_config)
+            or vllm_config.parallel_config.decode_context_parallel_size != 1
+        ):
+            return None
+        if not model_config.enforce_eager and vllm_config.compilation_config.cudagraph_mode not in (
+            CUDAGraphMode.NONE,
+            CUDAGraphMode.FULL_DECODE_ONLY,
+        ):
+            return None
+        # The worker loads its SoC-matched extension before model construction.
+        # Only the A3 build registers this op.
+        op = getattr(torch.ops._C_ascend, "dsv41_mla_prolog", None)
+        return op if op is not None and enable_custom_op() else None
 
     def _get_layer_metadata(self, metadata) -> DeepseekV41LayerMetadata:
         swa = metadata[self.swa_prefix]
@@ -436,20 +481,146 @@ class AscendDSAV41Impl:
     def _prepare_inputs_and_caches(self, attn, hidden_states, metadata, metadata_by_prefix):
         return self._preprocess(attn, hidden_states, metadata, metadata)
 
+    def _try_fused_mla_prolog(self, attn, x, cos, sin, metadata):
+        tokens = x.shape[0]
+        if (
+            not 0 < tokens <= MLA_PROLOG_MAX_TOKENS
+            or x.shape != (tokens, MLA_PROLOG_HIDDEN_SIZE)
+            or x.dtype != torch.bfloat16
+            or x.device.type != "npu"
+            or not x.is_contiguous()
+            or metadata.storage_block_size != MLA_PROLOG_CACHE_PAGE_ROWS
+            or getattr(attn, "packed_cache_ops", None) is not None
+            or (self.role.is_index_source and getattr(attn.indexer, "fused_prologue_qw", None) is not None)
+            or attn.head_dim != MLA_PROLOG_HEAD_SIZE
+            or attn.head_dim - attn.nope_head_dim != MLA_PROLOG_ROPE_SIZE
+            or attn.q_lora_rank != MLA_PROLOG_Q_RANK
+            or not 0 < attn.n_local_heads <= MLA_PROLOG_MAX_HEADS
+        ):
+            return None
+
+        cache = attn.dsa_attn.swa_cache_layer.kv_cache
+        slots = metadata.flat_slot_mapping
+        page_rows, width = MLA_PROLOG_CACHE_PAGE_ROWS, MLA_PROLOG_HEAD_SIZE
+        if (
+            not isinstance(cache, torch.Tensor)
+            or cache.dtype != torch.bfloat16
+            or cache.device != x.device
+            or cache.shape[1:] not in ((page_rows, width), (page_rows, 1, width))
+            or cache.shape[0] == 0
+            or cache.stride(-1) != 1
+            or cache.stride(1) < width
+            or (cache.shape[0] > 1 and cache.stride(0) < (page_rows - 1) * cache.stride(1) + width)
+            or slots is None
+            or slots.ndim != 1
+            or slots.shape[0] < tokens
+            or slots.dtype != torch.int64
+            or slots.device != x.device
+            or not slots.is_contiguous()
+        ):
+            return None
+
+        scheme = getattr(attn.wq_b.quant_method, "quant_method", None)
+        if type(scheme) is not AscendW8A8DynamicLinearMethod:
+            return None
+        q_columns = attn.n_local_heads * MLA_PROLOG_HEAD_SIZE
+        w_qb = attn.wq_b.weight
+        if (
+            w_qb.dtype != torch.int8
+            or w_qb.device != x.device
+            or w_qb.storage_offset() != 0
+            or w_qb.shape != (MLA_PROLOG_Q_RANK, q_columns)
+            or torch_npu.get_npu_format(w_qb) != ACL_FORMAT_FRACTAL_NZ
+        ):
+            return None
+        nz_tile_rows = MLA_PROLOG_INT8_NZ_TILE_ROWS
+        nz_tile_columns = MLA_PROLOG_INT8_NZ_TILE_COLUMNS
+        if torch.ops._C_ascend.get_npu_storage_shape(w_qb) != [
+            q_columns // nz_tile_columns,
+            MLA_PROLOG_Q_RANK // nz_tile_rows,
+            nz_tile_rows,
+            nz_tile_columns,
+        ]:
+            return None
+        eps = attn.q_norm.variance_epsilon
+        if not 0 < eps <= torch.finfo(torch.float32).max or eps != attn.kv_norm.variance_epsilon:
+            return None
+        bf16_inputs = (
+            (attn.wq_a.weight, (MLA_PROLOG_Q_RANK, MLA_PROLOG_HIDDEN_SIZE)),
+            (attn.q_norm.weight, (MLA_PROLOG_Q_RANK,)),
+            (attn.wq_b.weight_scale, (q_columns,)),
+            (attn.wkv.weight, (MLA_PROLOG_HEAD_SIZE, MLA_PROLOG_HIDDEN_SIZE)),
+            (attn.kv_norm.weight, (MLA_PROLOG_HEAD_SIZE,)),
+        )
+        if any(
+            tensor is None
+            or tensor.shape != shape
+            or tensor.dtype != torch.bfloat16
+            or tensor.device != x.device
+            or not tensor.is_contiguous()
+            or is_internal_npu_format(tensor)
+            for tensor, shape in bf16_inputs
+        ):
+            return None
+        if any(
+            tensor.shape != (tokens, 1, 1, MLA_PROLOG_ROPE_SIZE)
+            or tensor.dtype != torch.float32
+            or tensor.device != x.device
+            or not tensor.is_contiguous()
+            for tensor in (cos, sin)
+        ):
+            return None
+
+        return self._fused_mla_prolog(
+            x,
+            attn.wq_a.weight,
+            attn.q_norm.weight,
+            w_qb,
+            attn.wq_b.weight_scale,
+            attn.wkv.weight,
+            attn.kv_norm.weight,
+            cos,
+            sin,
+            slots[:tokens],
+            cache,
+            eps,
+        )
+
     def _preprocess(self, attn, hidden_states, local_metadata, global_metadata):
         """Prepare rank-local queries and replicated caches.
 
         All projections use the same local hidden states and RoPE. Global
         metadata addresses the gathered caches; without PCP both views coincide.
         """
-        hidden_states = hidden_states[: local_metadata.swa.num_actual_tokens]
-        cos, sin = (
-            local_metadata.rope(attn.rotary_emb.layername, hidden_states.shape[0])
-            if hidden_states.shape[0]
-            else (None, None)
-        )
-        if hidden_states.shape[0] and self.multistream_dsv4_dsa_overlap:
-            q, qr = self._multistream_qkv(attn, hidden_states, cos, sin, local_metadata.swa)
+        swa = local_metadata.swa
+        num_tokens = swa.num_actual_tokens
+        cos, sin = local_metadata.rope(attn.rotary_emb.layername, num_tokens) if num_tokens else (None, None)
+        fused = None
+        if (
+            self._fused_mla_prolog is not None
+            and local_metadata is global_metadata
+            and swa.global_metadata is None
+            and swa.num_prefills == 0
+        ):
+            mode = get_forward_context().cudagraph_runtime_mode
+            is_full_graph = mode == CUDAGraphMode.FULL
+            # FULL_DECODE_ONLY capture buckets can pad the requests and tokens.
+            if is_full_graph or (mode == CUDAGraphMode.NONE and swa.num_decodes == swa.num_reqs):
+                fused_tokens = swa.num_input_tokens if is_full_graph else num_tokens
+                if 0 < fused_tokens <= hidden_states.shape[0]:
+                    # Replay uses the capture bucket's shape and persistent slots.
+                    fused_cos, fused_sin = cos, sin
+                    if fused_tokens != num_tokens:
+                        fused_cos, fused_sin = local_metadata.rope(attn.rotary_emb.layername, fused_tokens)
+                    fused = self._try_fused_mla_prolog(attn, hidden_states[:fused_tokens], fused_cos, fused_sin, swa)
+
+        hidden_states = hidden_states[:num_tokens]
+        if fused is not None:
+            q, qr = fused
+            if fused_tokens != num_tokens:
+                q, qr = q[:num_tokens], qr[:num_tokens]
+        elif hidden_states.shape[0] and self.multistream_dsv4_dsa_overlap:
+            q, qr = self._multistream_qkv(attn, hidden_states, cos, sin, swa)
         else:
             if hidden_states.shape[0]:
                 qr = attn.q_norm(attn.wq_a(hidden_states))
@@ -464,10 +635,11 @@ class AscendDSAV41Impl:
                 q = qr = None
                 kv = hidden_states.new_empty((0, attn.head_dim))
             # Empty PCP ranks still participate in the replicated-cache gather.
-            self._write_swa_cache(attn, local_metadata.swa, kv)
+            self._write_swa_cache(attn, swa, kv)
         prepared_indexer = None
         if q is not None:
-            self._apply_rotary(attn, q, cos, sin)
+            if fused is None:
+                self._apply_rotary(attn, q, cos, sin)
             # Consume local Query RoPE before compression can reuse source tables.
             prepared_indexer = self._prepare_indexer_inputs(attn, hidden_states, qr, cos, sin)
         self._prepare_compressed_cache(attn, hidden_states, cos, sin, local_metadata, global_metadata, prepared_indexer)

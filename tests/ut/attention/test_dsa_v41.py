@@ -3,10 +3,11 @@
 """Regression tests for V4.1 index selection and compressor scheduling."""
 
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
+from vllm.config.compilation import CUDAGraphMode
 
 from vllm_ascend.attention import dsa_v41
 from vllm_ascend.attention.context_parallel import dsa_v41_cp
@@ -390,3 +391,300 @@ def test_a5_indexer_uses_prequantized_query(monkeypatch):
     )
     assert result[0] is quantized
     assert result[1].shape == (2, 1, 2, 2)
+
+
+@pytest.mark.parametrize(
+    "model_type, mode, dcp, custom_ops, registered, expect_available",
+    [
+        ("deepseek_v41", CUDAGraphMode.NONE, 1, True, True, True),
+        ("deepseek_v41", CUDAGraphMode.FULL_DECODE_ONLY, 1, True, True, True),
+        ("deepseek_v41_text", CUDAGraphMode.FULL_DECODE_ONLY, 1, True, True, True),
+        ("deepseek_v41", CUDAGraphMode.FULL, 1, True, True, False),
+        ("deepseek_v41", CUDAGraphMode.PIECEWISE, 1, True, True, False),
+        ("deepseek_v41", CUDAGraphMode.FULL_AND_PIECEWISE, 1, True, True, False),
+        ("deepseek_v41", CUDAGraphMode.NONE, 2, True, True, False),
+        ("deepseek_v41", CUDAGraphMode.NONE, 1, False, True, False),
+        ("deepseek_v41", CUDAGraphMode.NONE, 1, True, False, False),
+        ("deepseek_v4", CUDAGraphMode.FULL_DECODE_ONLY, 1, True, True, False),
+        ("deepseek_v32", CUDAGraphMode.NONE, 1, True, True, False),
+        (None, CUDAGraphMode.NONE, 1, True, True, False),
+    ],
+)
+def test_mla_prologue_activation(monkeypatch, model_type, mode, dcp, custom_ops, registered, expect_available):
+    op = Mock() if registered else None
+    ops = SimpleNamespace(dsv41_mla_prolog=op, dsv41_mla_prolog_no_cache=Mock())
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(enforce_eager=False, hf_config=SimpleNamespace(model_type=model_type)),
+        compilation_config=SimpleNamespace(cudagraph_mode=mode),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=dcp),
+        kv_transfer_config=SimpleNamespace(is_kv_consumer=True, is_kv_producer=False),
+    )
+    enable_custom_op = Mock(return_value=custom_ops)
+    monkeypatch.setattr(dsa_v41, "get_current_vllm_config_or_none", lambda: vllm_config if model_type else None)
+    monkeypatch.setattr(dsa_v41, "enable_custom_op", enable_custom_op)
+    monkeypatch.setattr(torch.ops, "_C_ascend", ops)
+
+    assert AscendDSAV41Impl._resolve_fused_mla_prolog() is (op if expect_available else None)
+    if not registered or model_type not in {"deepseek_v41", "deepseek_v41_text"}:
+        enable_custom_op.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "kv_role, expect_available",
+    [(None, False), ("kv_producer", False), ("kv_both", False), ("kv_consumer", True)],
+)
+def test_mla_prologue_only_on_decode_node(monkeypatch, kv_role, expect_available):
+    transfer = None
+    if kv_role is not None:
+        transfer = SimpleNamespace(
+            is_kv_consumer=kv_role in {"kv_consumer", "kv_both"},
+            is_kv_producer=kv_role in {"kv_producer", "kv_both"},
+        )
+    config = SimpleNamespace(
+        kv_transfer_config=transfer,
+        model_config=SimpleNamespace(enforce_eager=True, hf_config=SimpleNamespace(model_type="deepseek_v41")),
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.PIECEWISE),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+    )
+    op = Mock()
+    enable_custom_op = Mock(return_value=True)
+    monkeypatch.setattr(dsa_v41, "get_current_vllm_config_or_none", lambda: config)
+    monkeypatch.setattr(dsa_v41, "enable_custom_op", enable_custom_op)
+    monkeypatch.setattr(torch.ops, "_C_ascend", SimpleNamespace(dsv41_mla_prolog=op))
+
+    assert AscendDSAV41Impl._resolve_fused_mla_prolog() is (op if expect_available else None)
+    assert enable_custom_op.call_count == int(expect_available)
+
+
+@pytest.mark.parametrize(
+    "mode, prefills, decodes, replicated, decode_op_available, fused_tokens, op_succeeds",
+    [
+        (CUDAGraphMode.NONE, 0, 2, False, True, 2, True),
+        (CUDAGraphMode.NONE, 2, 0, False, False, None, False),
+        (CUDAGraphMode.NONE, 1, 1, False, True, None, False),
+        (CUDAGraphMode.NONE, 1, 1, True, True, None, False),
+        (CUDAGraphMode.NONE, 2, 0, False, True, None, False),
+        (CUDAGraphMode.NONE, 0, 2, False, True, 2, False),
+        (CUDAGraphMode.NONE, 0, 2, False, False, None, False),
+        (CUDAGraphMode.NONE, 0, 2, True, True, None, False),
+        (CUDAGraphMode.NONE, 0, 0, False, True, None, False),
+        (CUDAGraphMode.FULL, 0, 1, False, True, 4, True),
+        (CUDAGraphMode.FULL, 0, 1, False, False, None, False),
+        (CUDAGraphMode.FULL, 1, 1, False, True, None, False),
+        (CUDAGraphMode.FULL, 0, 2, True, True, None, False),
+        (CUDAGraphMode.PIECEWISE, 1, 1, False, True, None, False),
+        (CUDAGraphMode.PIECEWISE, 0, 2, False, True, None, False),
+    ],
+)
+def test_mla_prologue_preserves_indexer_and_compression(
+    monkeypatch, mode, prefills, decodes, replicated, decode_op_available, fused_tokens, op_succeeds
+):
+    impl = AscendDSAV41Impl.__new__(AscendDSAV41Impl)
+    impl.role = SimpleNamespace(is_index_source=False)
+    impl.multistream_dsv4_dsa_overlap = False
+    impl._fused_mla_prolog = Mock() if decode_op_available else None
+    x = torch.empty(4, 4, dtype=torch.bfloat16)
+    q, qr, kv = (torch.empty(fused_tokens or 2, 4, dtype=x.dtype) for _ in range(3))
+    cos, sin = torch.empty(4, 2), torch.empty(4, 2)
+    batch_swa = SimpleNamespace(num_prefills=prefills)
+    swa = SimpleNamespace(
+        num_actual_tokens=2,
+        num_input_tokens=4,
+        num_prefills=0 if replicated else prefills,
+        num_decodes=decodes,
+        num_reqs=2,
+        global_metadata=batch_swa if replicated else None,
+    )
+    local_metadata = SimpleNamespace(swa=swa, rope=Mock(side_effect=lambda _, tokens: (cos[:tokens], sin[:tokens])))
+    global_metadata = SimpleNamespace(swa=batch_swa) if replicated else local_metadata
+    attn = SimpleNamespace(
+        rotary_emb=SimpleNamespace(layername="test"),
+        q_norm=Mock(return_value=qr),
+        wq_a=Mock(),
+        wq_b=Mock(return_value=q),
+        head_dim=4,
+    )
+    impl._try_fused_mla_prolog = Mock(return_value=(q, qr) if op_succeeds else None)
+    impl._project_kv = Mock(return_value=kv)
+    impl._write_swa_cache = Mock()
+    impl._apply_rotary = Mock()
+    impl._prepare_indexer_inputs = Mock()
+    impl._prepare_compressed_cache = Mock()
+    monkeypatch.setattr(dsa_v41, "get_forward_context", lambda: SimpleNamespace(cudagraph_runtime_mode=mode))
+
+    q_out, indexer = impl._preprocess(attn, x, local_metadata, global_metadata)
+
+    assert q_out.data_ptr() == q.data_ptr()
+    assert q_out.size(0) == 2
+    assert indexer is impl._prepare_indexer_inputs.return_value
+    indexer_attn, indexer_x, indexer_qr, indexer_cos, indexer_sin = impl._prepare_indexer_inputs.call_args.args
+    assert indexer_attn is attn
+    assert indexer_x.data_ptr() == x.data_ptr()
+    assert indexer_qr.data_ptr() == qr.data_ptr()
+    assert indexer_x.size(0) == indexer_qr.size(0) == indexer_cos.size(0) == indexer_sin.size(0) == 2
+    assert impl._prepare_compressed_cache.call_args.args[4:] == (local_metadata, global_metadata, indexer)
+    if fused_tokens is None:
+        impl._try_fused_mla_prolog.assert_not_called()
+    else:
+        impl._try_fused_mla_prolog.assert_called_once()
+        _, fused_x, fused_cos, fused_sin, fused_swa = impl._try_fused_mla_prolog.call_args.args
+        assert fused_swa is swa
+        assert fused_x.size(0) == fused_cos.size(0) == fused_sin.size(0) == fused_tokens
+    if op_succeeds:
+        attn.wq_a.assert_not_called()
+        impl._project_kv.assert_not_called()
+        impl._apply_rotary.assert_not_called()
+    else:
+        attn.wq_a.assert_called_once()
+        impl._project_kv.assert_called_once()
+        impl._apply_rotary.assert_called_once()
+    if op_succeeds:
+        impl._write_swa_cache.assert_not_called()
+    else:
+        impl._write_swa_cache.assert_called_once_with(attn, swa, kv)
+
+
+@pytest.mark.parametrize(
+    "tokens, block_size, packed_cache",
+    [(0, 128, None), (4097, 128, None), (3, 64, None), (3, 128, object())],
+)
+def test_mla_prologue_skips_ineligible_batches(tokens, block_size, packed_cache):
+    impl = AscendDSAV41Impl.__new__(AscendDSAV41Impl)
+    impl._fused_mla_prolog = Mock()
+    attn = SimpleNamespace(packed_cache_ops=packed_cache)
+    metadata = SimpleNamespace(storage_block_size=block_size)
+    # Shape-only input ensures the batch gate exits before reading any weights.
+    x = SimpleNamespace(
+        shape=(tokens, 5120),
+        dtype=torch.bfloat16,
+        device=SimpleNamespace(type="npu"),
+        is_contiguous=lambda: True,
+    )
+    assert impl._try_fused_mla_prolog(attn, x, None, None, metadata) is None
+    impl._fused_mla_prolog.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "local_heads, weight_layout, expected",
+    [
+        (0, "nz", False),
+        (1, "nz", True),
+        (3, "nz", True),
+        (16, "nz", True),
+        (64, "nz", True),
+        (65, "nz", False),
+        (3, "nd", False),
+        (3, "wrong_nz_shape", False),
+        (3, "nz_offset", False),
+        (3, "bf16_projection_nz", False),
+    ],
+)
+def test_mla_prologue_requires_supported_heads_and_weight_layout(monkeypatch, local_heads, weight_layout, expected):
+    impl = AscendDSAV41Impl.__new__(AscendDSAV41Impl)
+    impl.role = SimpleNamespace(is_index_source=False)
+    impl._fused_mla_prolog = Mock()
+    device = SimpleNamespace(type="npu")
+    tokens, hidden, rank, head_dim = 3, 5120, 1280, 512
+    columns = local_heads * head_dim
+
+    def tensor(shape, dtype=torch.bfloat16):
+        return SimpleNamespace(dtype=dtype, shape=torch.Size(shape), device=device, is_contiguous=lambda: True)
+
+    cache = Mock(spec=torch.Tensor, dtype=torch.bfloat16, device=device, shape=(2, 128, head_dim))
+    cache.stride.side_effect = (128 * head_dim, head_dim, 1).__getitem__
+    slots = MagicMock(
+        spec=torch.Tensor, dtype=torch.int64, device=device, shape=(tokens + 1,), ndim=1, is_contiguous=lambda: True
+    )
+    method = object.__new__(dsa_v41.AscendW8A8DynamicLinearMethod)
+    weight_scale = tensor((columns,))
+    weight_scale.numel = lambda: columns
+    weight = tensor((rank, columns), torch.int8)
+    weight.storage_offset = lambda: int(weight_layout == "nz_offset")
+    attn = SimpleNamespace(
+        n_heads=64,
+        n_local_heads=local_heads,
+        q_lora_rank=rank,
+        head_dim=head_dim,
+        nope_head_dim=448,
+        wq_a=SimpleNamespace(weight=tensor((rank, hidden))),
+        wq_b=SimpleNamespace(
+            quant_method=SimpleNamespace(quant_method=method),
+            weight=weight,
+            weight_scale=weight_scale,
+        ),
+        wkv=SimpleNamespace(weight=tensor((head_dim, hidden))),
+        q_norm=SimpleNamespace(weight=tensor((rank,)), variance_epsilon=1e-20),
+        kv_norm=SimpleNamespace(weight=tensor((head_dim,)), variance_epsilon=1e-20),
+        indexer=None,
+        dsa_attn=SimpleNamespace(swa_cache_layer=SimpleNamespace(kv_cache=cache)),
+    )
+    x = tensor((tokens, hidden))
+    cos, sin = (tensor((tokens, 1, 1, 64), torch.float32) for _ in range(2))
+    metadata = SimpleNamespace(storage_block_size=128, flat_slot_mapping=slots)
+    storage_shape = [columns // 32, rank // 16, 16, 32] if weight_layout != "wrong_nz_shape" else [columns, rank]
+    monkeypatch.setattr(torch.ops, "_C_ascend", SimpleNamespace(get_npu_storage_shape=Mock(return_value=storage_shape)))
+    weight_format = dsa_v41.ACL_FORMAT_FRACTAL_NZ if weight_layout != "nd" else 2
+    monkeypatch.setattr(dsa_v41.torch_npu, "get_npu_format", lambda tensor: weight_format, raising=False)
+    monkeypatch.setattr(
+        dsa_v41,
+        "is_internal_npu_format",
+        lambda tensor: weight_layout == "bf16_projection_nz" and tensor is attn.wq_a.weight,
+    )
+
+    result = impl._try_fused_mla_prolog(attn, x, cos, sin, metadata)
+
+    if expected:
+        slots.__getitem__.assert_called_once_with(slice(None, tokens))
+        impl._fused_mla_prolog.assert_called_once_with(
+            x,
+            attn.wq_a.weight,
+            attn.q_norm.weight,
+            attn.wq_b.weight,
+            weight_scale,
+            attn.wkv.weight,
+            attn.kv_norm.weight,
+            cos,
+            sin,
+            slots.__getitem__.return_value,
+            cache,
+            1e-20,
+        )
+        assert result is impl._fused_mla_prolog.return_value
+    else:
+        impl._fused_mla_prolog.assert_not_called()
+        assert result is None
+
+
+def test_mla_prologue_fallback_preserves_a5_indexer_query_quantization():
+    impl = AscendDSAV41Impl.__new__(AscendDSAV41Impl)
+    impl.role = SimpleNamespace(is_index_source=True)
+    impl.multistream_dsv4_dsa_overlap = False
+    x, qr, q, kv = (torch.ones(2, 4, dtype=torch.bfloat16) for _ in range(4))
+    quantized_qr = qr.to(torch.int8), torch.ones(2)
+    projection = SimpleNamespace(quantize=Mock(return_value=quantized_qr), matmul=Mock(return_value=q))
+    attn = SimpleNamespace(
+        rotary_emb=SimpleNamespace(layername="test"),
+        wq_a=Mock(return_value=qr),
+        q_norm=Mock(return_value=qr),
+        wq_b=Mock(bias=None),
+        head_dim=4,
+        indexer=SimpleNamespace(fused_prologue_qw=object()),
+        dsa_attn=SimpleNamespace(dsa_attn=SimpleNamespace(impl=SimpleNamespace(cv_wq_b=projection))),
+    )
+    cos, sin = torch.empty(2, 2), torch.empty(2, 2)
+    metadata = SimpleNamespace(swa=SimpleNamespace(num_actual_tokens=2), rope=Mock(return_value=(cos, sin)))
+    impl._project_kv = Mock(return_value=kv)
+    impl._write_swa_cache = Mock()
+    impl._apply_rotary = Mock()
+    impl._prepare_indexer_inputs = Mock()
+    impl._prepare_compressed_cache = Mock()
+
+    query, prepared = impl._preprocess(attn, x, metadata, metadata)
+
+    assert query.shape == (2, 1, 4)
+    assert query.data_ptr() == q.data_ptr()
+    assert prepared is impl._prepare_indexer_inputs.return_value
+    assert impl._prepare_indexer_inputs.call_args.args[2] is quantized_qr
+    projection.quantize.assert_called_once_with(qr)
+    projection.matmul.assert_called_once_with(*quantized_qr, bias=None)
+    attn.wq_b.assert_not_called()
